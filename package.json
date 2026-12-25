@@ -24,6 +24,10 @@
     "test:app": "npm run build && node --test \"test/app/*.test.ts\"",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json"
   },
+  "foxDrivers": {
+    "mongodb": "7.10.1",
+    "redis": "6.4.0"
+  },
   "devDependencies": {
     "@types/node": "24.19.5",
     "electron": "45.8.2",

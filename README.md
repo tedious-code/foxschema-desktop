@@ -9,8 +9,8 @@ see [docs/PLAN.md](docs/PLAN.md). To use Fox today, install the `foxschema` pack
 
 ## Run it
 
-You need Node 24 and a `foxschema` package that has the `serve` command. No
-published version has it yet, so build the package from the foxSchema repo:
+You need Node 24 and a `foxschema` package that has the `serve` command and
+`FOXSCHEMA_MANAGED_DRIVERS`. No published version has them yet, so build the package from the foxSchema repo:
 
 ```bash
 npm ci
@@ -27,10 +27,19 @@ Fox is already running, the window opens that one and leaves it running on quit.
 ```bash
 npm run typecheck
 npm test            # rules and parsing, no window
-npm run test:app    # the real app: compare, workflow, code cell, quit, crash
+npm run test:app    # the real app: compare, workflow, exports, windows, quit, crash
 ```
 
-`test:app` opens windows, and uses a throwaway home folder and port.
+`test:app` opens windows, and uses a throwaway home folder and port. It skips
+MongoDB, Redis and PostgreSQL unless given their ports on this machine. Run it
+with all three before changing `prepare-runtime.mjs`:
+
+```bash
+docker run -d --rm --name fox-desktop-mongo -p 127.0.0.1:27117:27017 mongo:7
+docker run -d --rm --name fox-desktop-redis -p 127.0.0.1:6479:6379 redis:7-alpine
+docker run -d --rm --name fox-desktop-pg -p 127.0.0.1:5532:5432 -e POSTGRES_PASSWORD=desktop-test postgres:16-alpine
+FOX_TEST_MONGO=27117 FOX_TEST_REDIS=6479 FOX_TEST_POSTGRES=5532 npm run test:app
+```
 
 ## How it works
 
@@ -38,6 +47,8 @@ npm run test:app    # the real app: compare, workflow, code cell, quit, crash
 |---|---|
 | `src/main.ts` | The window, permissions, and starting and quitting |
 | `src/fox-server.ts` | Runs `foxschema serve` and stops it with the app |
+| `src/menu.ts` | The menu bar and right-click menu, clear of Fox's own shortcuts |
+| `src/settings.ts` | The remembered window size and save folder |
 | `src/navigation.ts` | What may open in the window; everything else goes to the browser |
 | `scripts/prepare-runtime.mjs` | Fills `runtime/` with Node and Fox, and checks that every driver loads |
 

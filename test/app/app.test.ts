@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -68,6 +69,17 @@ async function goneWithin(ms: number): Promise<boolean> {
   }
   return false;
 }
+
+/** Answer the app's own message boxes with this button, and keep what they said. */
+const answerDialogs = (button: number) =>
+  app.evaluate(({ dialog }, response) => {
+    const said: string[] = [];
+    (globalThis as { said?: string[] }).said = said;
+    const note = (args: unknown[]) => void said.push((args.at(-1) as { message: string }).message);
+    dialog.showMessageBox = (async (...args: unknown[]) => (note(args), { response, checkboxChecked: false })) as never;
+    dialog.showMessageBoxSync = ((...args: unknown[]) => (note(args), response)) as never;
+  }, button);
+const dialogsSaid = () => app.evaluate(() => (globalThis as { said?: string[] }).said ?? []);
 
 /** A request made by the page itself, with the window's own session. */
 const call = (method: string, path: string, body?: unknown) =>
@@ -137,7 +149,7 @@ test('compares two databases', async () => {
       name,
       dialect: 'sqlite',
       schema: 'main',
-      option: { host: '', port: 0, user: '', database: file },
+      option: { host: '', port: 0, username: '', database: file },
     });
     const id = saved.body?.id ?? saved.body?.connection?.id;
     assert.ok(id, JSON.stringify(saved.body));
@@ -156,6 +168,38 @@ test('runs a code cell in its sandbox', async () => {
   assert.equal(cell.status, 200, JSON.stringify(cell.body));
   assert.match(JSON.stringify(cell.body), /42/);
 });
+
+test('has MongoDB and Redis, and offers no driver installs', async () => {
+  const { body } = await call('GET', '/api/system/drivers?latest=1');
+  assert.equal(body.managed, true);
+  const installed = Object.fromEntries(
+    (body.drivers as Array<{ packageName: string; installed: boolean }>).map((d) => [d.packageName, d.installed])
+  );
+  assert.equal(installed.mongodb, true);
+  assert.equal(installed.redis, true);
+  assert.equal(installed.ibm_db, false);
+  assert.equal((await call('POST', '/api/system/drivers/install', { packageName: 'ibm_db' })).status, 403);
+});
+
+/** Live databases, when given as ports on this machine: see README.md, "Test it". */
+for (const [dialect, port] of [
+  ['mongodb', process.env.FOX_TEST_MONGO],
+  ['redis', process.env.FOX_TEST_REDIS],
+] as const) {
+  test(`writes to and reads from ${dialect}`, { skip: !port }, async () => {
+    const statements =
+      dialect === 'redis'
+        ? ["INSERT INTO desktop (id, v) VALUES ('1', 'works')", "SELECT id, v FROM desktop WHERE id = '1'"]
+        : ["INSERT INTO desktop (id, v) VALUES (1, 'works')", 'SELECT v FROM desktop WHERE id = 1'];
+    const answer = await call('POST', '/api/sql/execute', {
+      dialect,
+      option: { host: '127.0.0.1', port: Number(port), username: '', password: '', database: dialect === 'redis' ? '0' : 'test' },
+      statements,
+    });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.match(JSON.stringify(answer.body.results?.at(-1)), /works/, JSON.stringify(answer.body).slice(0, 600));
+  });
+}
 
 test('runs a workflow in its sandbox', async () => {
   const services = await call('GET', '/api/system/services');
@@ -188,6 +232,50 @@ test('runs a workflow in its sandbox', async () => {
   assert.equal(status, 'succeeded');
 });
 
+/**
+ * PostgreSQL, because its driver is a package: the sandbox may read only the
+ * node_modules inside Fox's own folder. SQLite passes wherever the drivers are.
+ */
+const postgres = process.env.FOX_TEST_POSTGRES;
+test('a workflow can load a database driver inside the sandbox', { skip: !postgres }, async () => {
+  const saved = await call('POST', '/api/connections', {
+    name: 'workflow-postgres',
+    dialect: 'postgres',
+    schema: 'public',
+    savePassword: true,
+    option: { host: '127.0.0.1', port: Number(postgres), username: 'postgres', password: 'desktop-test', database: 'postgres' },
+  });
+  const id = saved.body?.connection?.id;
+  assert.ok(id, JSON.stringify(saved.body));
+  // What "Allow in workflows" does on the screen.
+  const grant = await call('PUT', `/api/workflow/connections/${id}/grant`);
+  assert.equal(grant.status, 200, JSON.stringify(grant.body));
+  const put = await call('PUT', '/api/workflow/engine/workflows/desktop-db', {
+    id: 'desktop-db',
+    name: 'Desktop database',
+    triggers: [{ id: 'manual', kind: 'manual', enabled: true }],
+    pipelines: [
+      {
+        id: 'main',
+        name: 'Main',
+        pipes: [
+          { id: 'read', role: 'source', type: 'source.db.sql', credentialId: grant.body.credentialId, config: { sql: 'SELECT 42 AS answer' } },
+        ],
+        edges: [],
+      },
+    ],
+  });
+  assert.ok(put.status < 300, JSON.stringify(put.body));
+  const run = await call('POST', '/api/workflow/engine/workflows/desktop-db/run');
+  const runId = run.body.runId ?? run.body.id;
+  let last: { status?: string } = {};
+  for (let i = 0; i < 40 && !['succeeded', 'failed', 'cancelled'].includes(last.status ?? ''); i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    last = (await call('GET', `/api/workflow/engine/runs/${runId}`)).body ?? {};
+  }
+  assert.equal(last.status, 'succeeded', JSON.stringify(last).slice(0, 800));
+});
+
 test('shows the workspace', async () => {
   await page.reload();
   await page.getByText('Skip — take me to the app').click({ timeout: 15_000 });
@@ -198,14 +286,100 @@ test('shows the workspace', async () => {
   }
 });
 
+test('the drivers list has no install, remove or update buttons', async () => {
+  const card = page.getByTestId('home-drivers');
+  if (!(await card.isVisible())) await page.getByText('System status & database drivers').click();
+  await card.getByText('MongoDB', { exact: true }).waitFor({ timeout: 10_000 });
+  assert.equal(await card.getByRole('button').count(), 0);
+});
+
+test('saves an export where asked, and remembers the folder', async () => {
+  const folder = join(home, 'exports');
+  mkdirSync(folder);
+  // The system's save window cannot be driven from here, so choose for it.
+  await app.evaluate(({ session }, to) => {
+    session.defaultSession.once('will-download', (_event, item) => {
+      (globalThis as { offered?: string }).offered = item.getSaveDialogOptions().defaultPath;
+      item.setSavePath(`${to}/${item.getFilename()}`);
+    });
+  }, folder);
+  await page.evaluate(() => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob(['a,b\n1,2\n'], { type: 'text/csv' }));
+    link.download = 'rows.csv';
+    link.click();
+  });
+  const file = join(folder, 'rows.csv');
+  for (let i = 0; i < 50; i++) {
+    try {
+      if (readFileSync(join(home, 'electron', 'window.json'), 'utf8').includes('exports')) break;
+    } catch {
+      /* not written yet */
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(readFileSync(file, 'utf8'), 'a,b\n1,2\n');
+  assert.match(await app.evaluate(() => (globalThis as { offered?: string }).offered ?? ''), /rows\.csv$/);
+  assert.equal(JSON.parse(readFileSync(join(home, 'electron', 'window.json'), 'utf8')).saveFolder, folder);
+});
+
+test('opens a second window from the menu, still signed in', async () => {
+  const opening = app.waitForEvent('window');
+  await app.evaluate(({ Menu }) => {
+    const file = Menu.getApplicationMenu()!.items.find((item) => item.label === 'File')!;
+    file.submenu!.items.find((item) => item.label === 'New Window')!.click();
+  });
+  const second = await opening;
+  await second.waitForLoadState('load');
+  assert.equal(await second.evaluate(async () => (await fetch('/api/auth/me')).status), 200);
+  await second.close();
+});
+
+test('asks before closing a window with unsaved changes', async () => {
+  await page.evaluate(() => {
+    const keep = (event: Event) => event.preventDefault();
+    (globalThis as { keep?: unknown }).keep = keep;
+    addEventListener('beforeunload', keep);
+  });
+  await page.mouse.click(700, 20);
+  await answerDialogs(0);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.close());
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(await dialogsSaid(), ['Leave without saving?']);
+  assert.equal(app.windows().length, 1, 'the window closed although the answer was Stay');
+  await page.evaluate(() => removeEventListener('beforeunload', (globalThis as { keep?: () => void }).keep!));
+});
+
+test('restarts a crashed server under the open page', { skip: process.platform === 'win32' }, async () => {
+  await page.evaluate(() => void ((globalThis as { mark?: string }).mark = 'unsaved work'));
+  await answerDialogs(0);
+  const pid = Number(execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' }).trim());
+  process.kill(pid, 'SIGKILL');
+  assert.ok(await goneWithin(3000));
+  let back = false;
+  for (let i = 0; i < 60 && !back; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    back = await answers();
+  }
+  assert.ok(back, 'the server did not come back');
+  assert.deepEqual(await dialogsSaid(), ['Fox Schema stopped working']);
+  assert.equal(await page.evaluate(() => (globalThis as { mark?: string }).mark), 'unsaved work');
+  assert.equal((await call('GET', '/api/auth/me')).status, 200, 'signed out by the restart');
+});
+
 test('quitting stops the server', async () => {
   assert.ok(await answers());
+  await app.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0]!.setBounds({ x: 60, y: 80, width: 1100, height: 700 });
+  });
   await app.close();
   assert.ok(await goneWithin(1000), 'the server outlived the app');
 });
 
-test('a crash of the app stops the server too', async () => {
+test('opens where it was, and a crash of the app stops the server too', async () => {
   await launch();
+  const { width, height } = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getBounds());
+  assert.deepEqual({ width, height }, { width: 1100, height: 700 });
   assert.ok(await answers());
   app.process().kill('SIGKILL');
   assert.ok(await goneWithin(10_000), 'the server outlived the app');

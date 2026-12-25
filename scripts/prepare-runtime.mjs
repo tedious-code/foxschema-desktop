@@ -10,7 +10,7 @@
  * machine only. Stage 4 downloads the official build for each system.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,22 +38,36 @@ const node = join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : '
 copyFileSync(process.execPath, node);
 chmodSync(node, 0o755);
 
-writeFileSync(join(runtime, 'fox', 'package.json'), '{ "private": true }\n');
-const npm = (...args) =>
-  execFileSync('npm', [...args, '--no-audit', '--no-fund', '--loglevel=error'], {
-    cwd: join(runtime, 'fox'),
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-  });
-// No install scripts, except for the one driver that needs its own.
-npm('install', spec, '--ignore-scripts');
-npm('rebuild', 'better-sqlite3');
+// The package is unpacked, not installed as a dependency: its workflow sandbox
+// may read only the node_modules inside its own folder, so the drivers must be
+// there and not beside it.
+const fox = join(runtime, 'fox');
+const windows = process.platform === 'win32';
+const npm = (args, options = {}) =>
+  execFileSync('npm', [...args, '--loglevel=error'], { cwd: fox, stdio: 'inherit', shell: windows, ...options });
+const packed = npm(['pack', spec, '--silent', '--pack-destination', runtime], {
+  cwd: runtime,
+  encoding: 'utf8',
+  stdio: ['ignore', 'pipe', 'inherit'],
+})
+  .trim()
+  .split('\n')
+  .pop();
+execFileSync('tar', ['-xzf', packed, '-C', 'fox', '--strip-components=1'], { cwd: runtime });
+rmSync(join(runtime, packed));
+
+// No install scripts, except for the one driver that needs its own. MongoDB
+// and Redis are not in the package; package.json here pins their versions.
+const { foxDrivers } = JSON.parse(readFileSync(join(runtime, '..', 'package.json'), 'utf8'));
+const extra = Object.entries(foxDrivers).map(([name, version]) => `${name}@${version}`);
+npm(['install', ...extra, '--save-exact', '--ignore-scripts', '--no-audit', '--no-fund']);
+npm(['rebuild', 'better-sqlite3']);
 // Db2 is left out: IBM's terms for shipping its client files are not checked
 // yet. Not `--omit=optional`, which also drops other drivers' native files.
-rmSync(join(runtime, 'fox', 'node_modules', 'ibm_db'), { recursive: true, force: true });
+rmSync(join(fox, 'node_modules', 'ibm_db'), { recursive: true, force: true });
 
 // A driver that is present but cannot load would only show when someone connects.
-const drivers = ['pg', 'mysql2', 'mssql', 'oracledb', 'better-sqlite3', '@clickhouse/client', '@duckdb/node-api', '@napi-rs/keyring'];
+const drivers = ['pg', 'mysql2', 'mssql', 'oracledb', 'better-sqlite3', '@clickhouse/client', '@duckdb/node-api', '@napi-rs/keyring', ...Object.keys(foxDrivers)];
 execFileSync(
   node,
   [
@@ -63,11 +77,11 @@ execFileSync(
      const { default: Database } = await import('better-sqlite3'); new Database(':memory:').close();
      const { DuckDBInstance } = await import('@duckdb/node-api'); await DuckDBInstance.create(':memory:');`,
   ],
-  { cwd: join(runtime, 'fox'), stdio: 'inherit' }
+  { cwd: fox, stdio: 'inherit' }
 );
 console.log(`drivers load: ${drivers.join(', ')}`);
 
-const version = execFileSync(node, [join(runtime, 'fox', 'node_modules', 'foxschema', 'dist', 'index.js'), '--version'], {
+const version = execFileSync(node, [join(fox, 'dist', 'index.js'), '--version'], {
   encoding: 'utf8',
 }).trim();
 console.log(`runtime/ ready: foxschema ${version} on Node ${process.version}`);

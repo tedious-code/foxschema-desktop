@@ -9,6 +9,6 @@ export interface RuntimePaths {
 export function runtimePaths(root: string, platform: NodeJS.Platform = process.platform): RuntimePaths {
   return {
     node: join(root, 'node', platform === 'win32' ? 'node.exe' : 'node'),
-    foxEntry: join(root, 'fox', 'node_modules', 'foxschema', 'dist', 'index.js'),
+    foxEntry: join(root, 'fox', 'dist', 'index.js'),
   };
 }

@@ -49,6 +49,8 @@ export function serverEnv(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   }
   // Fox would run `npm install -g`; this app updates as a whole.
   env.FOXSCHEMA_SELF_UPDATE = 'false';
+  // The drivers are part of this app: Fox hides its install and remove buttons.
+  env.FOXSCHEMA_MANAGED_DRIVERS = 'true';
   return env;
 }
 
