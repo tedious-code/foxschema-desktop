@@ -10,7 +10,15 @@ see [docs/PLAN.md](docs/PLAN.md). To use Fox today, install the `foxschema` pack
 ## Run it
 
 You need Node 24 and a `foxschema` package that has the `serve` command and
-`FOXSCHEMA_MANAGED_DRIVERS`. No published version has them yet, so build the package from the foxSchema repo:
+`FOXSCHEMA_APP_SIGN_IN_KEY`. No published version has them yet, so build the package in the foxSchema repo:
+
+```bash
+npm run build
+node apps/cli/scripts/prepare-publish.mjs
+(cd apps/cli/npm-pack && npm pack)
+```
+
+Then, here:
 
 ```bash
 npm ci
@@ -47,6 +55,7 @@ FOX_TEST_MONGO=27117 FOX_TEST_REDIS=6479 FOX_TEST_POSTGRES=5532 npm run test:app
 |---|---|
 | `src/main.ts` | The window, permissions, and starting and quitting |
 | `src/fox-server.ts` | Runs `foxschema serve` and stops it with the app |
+| `src/browser-sign-in.ts` | Google, Microsoft and GitHub sign-in through the person's browser |
 | `src/menu.ts` | The menu bar and right-click menu, clear of Fox's own shortcuts |
 | `src/settings.ts` | The remembered window size and save folder |
 | `src/navigation.ts` | What may open in the window; everything else goes to the browser |

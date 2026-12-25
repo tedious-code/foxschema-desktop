@@ -6,10 +6,10 @@
    window size and folder, a question before losing unsaved changes, restart
    after a server crash without losing the open page, MongoDB and Redis, and no
    driver install buttons (`FOXSCHEMA_MANAGED_DRIVERS` in foxSchema).
-3. **Sign-in with Google, Microsoft and GitHub.** It must open in the person's
-   browser and come back to the app, which needs a hand-over in foxSchema. Its
-   built-in sign-in accepts only `http://localhost:3210` on a person's machine.
-   Until then: email and password.
+3. **Sign-in with Google, Microsoft and GitHub.** Done on macOS: it opens in the
+   person's browser, and Fox hands the session to the app. Fox's built-in sign-in
+   accepts only port 3210 on a person's machine, so on another port the app says so.
+   Connecting Google Cloud (Credentials) does not come back to the app yet.
 4. **Installers.** macOS, Windows and Linux, each with the official Node build
    for that system, and each tested on a clean machine.
 5. **Signing, updates and releases.** Follows each `foxschema` release.
