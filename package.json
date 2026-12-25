@@ -1,0 +1,33 @@
+{
+  "name": "foxschema-desktop",
+  "productName": "Fox Schema",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Fox Schema in its own window: runs the published foxschema package with its own copy of Node.",
+  "author": "Huy Phan",
+  "license": "Apache-2.0",
+  "homepage": "https://foxschema.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tedious-code/foxschema-desktop.git"
+  },
+  "type": "module",
+  "main": "dist/main.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "runtime": "node scripts/prepare-runtime.mjs",
+    "build": "tsc -p tsconfig.json",
+    "start": "npm run build && electron .",
+    "test": "node --test \"test/unit/*.test.ts\"",
+    "test:app": "npm run build && node --test \"test/app/*.test.ts\"",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "electron": "45.8.2",
+    "playwright-core": "1.66.1",
+    "typescript": "6.0.3"
+  }
+}
