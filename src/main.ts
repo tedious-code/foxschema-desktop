@@ -14,6 +14,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const paths = runtimePaths(app.isPackaged ? join(process.resourcesPath, 'runtime') : join(root, 'runtime'));
 // A separate profile (the tests use one) keeps its own logs too.
 if (app.commandLine.hasSwitch('user-data-dir')) app.setAppLogsPath(join(app.getPath('userData'), 'logs'));
+const iconFile = join(root, 'resources', 'icon.png');
 const settingsFile = join(app.getPath('userData'), 'window.json');
 
 let server: FoxServer | undefined;
@@ -76,6 +77,23 @@ function askWhereToSave(ses: Session): void {
 /** The page whose sign-in is under way, so a second click does not start another. */
 const signingIn = new WeakSet<WebContents>();
 
+/** When macOS last put this app in front. */
+let inFrontSince = 0;
+app.on('did-become-active', () => {
+  inFrontSince = Date.now();
+});
+
+/**
+ * Opens the person's browser so that it ends up in front. macOS is not done
+ * putting an app in front when it says so: a browser opened in that moment is
+ * covered again by this window, and Fox can ask for one as soon as it starts.
+ */
+async function openBrowserInFront(url: string): Promise<void> {
+  const rest = inFrontSince + 1000 - Date.now();
+  if (rest > 0) await new Promise((done) => setTimeout(done, rest));
+  await shell.openExternal(url);
+}
+
 async function browserSignIn(contents: WebContents, provider: string): Promise<void> {
   const window = BrowserWindow.fromWebContents(contents);
   if (!window || !server || signingIn.has(contents)) return;
@@ -93,7 +111,7 @@ async function browserSignIn(contents: WebContents, provider: string): Promise<v
   try {
     const next = await signInThroughBrowser(origin, server.signInKey, provider, {
       fetch: (url, init) => contents.session.fetch(url, init),
-      openBrowser: (url) => shell.openExternal(url),
+      openBrowser: openBrowserInFront,
       askToWait: async (signal) => {
         const { response } = await dialog.showMessageBox(window, {
           type: 'info',
@@ -196,7 +214,7 @@ async function openWindow(url: string): Promise<void> {
     minHeight: 600,
     title: 'Fox Schema',
     backgroundColor: '#020617',
-    icon: join(root, 'resources', 'icon.png'),
+    icon: iconFile,
     webPreferences: web,
   });
   if (first && settings.maximized) window.maximize();
@@ -247,6 +265,8 @@ async function start(): Promise<void> {
   for (const file of [paths.node, paths.foxEntry]) {
     if (!existsSync(file)) throw new Error(`Part of the app is missing: ${file}`);
   }
+  // macOS takes a window's icon from the app itself; run from source, that is Electron's.
+  if (!app.isPackaged) app.dock?.setIcon(iconFile);
   settings = readSettings(settingsFile);
   const log = openLog();
   server = await FoxServer.start(paths, log, Number(process.env.FOXSCHEMA_PORT) || undefined);
