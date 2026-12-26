@@ -10,6 +10,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { type BackgroundWork, readWork } from './background.ts';
 import type { RuntimePaths } from './runtime-paths.ts';
 
 export interface FoxAddress {
@@ -134,6 +135,15 @@ export class FoxServer {
 
   get pid(): number | undefined {
     return this.#child.pid;
+  }
+
+  /** What workflows would still do with every window closed. */
+  async backgroundWork(): Promise<BackgroundWork> {
+    const res = await fetch(`http://localhost:${this.address.port}/api/workflow/background`, {
+      headers: { 'x-fox-app-key': this.signInKey },
+      signal: AbortSignal.timeout(5000),
+    });
+    return readWork(res.ok ? await res.json() : null);
   }
 
   /** Called if our server ends without being asked to. */

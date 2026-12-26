@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -114,7 +114,12 @@ before(async () => {
   await launch();
 });
 after(async () => {
-  await app?.close().catch(() => {});
+  // Not close(): after a failed test the app may rightly refuse to quit.
+  try {
+    app?.process().kill('SIGKILL');
+  } catch {
+    // Already gone.
+  }
   github?.close();
   rmSync(home, { recursive: true, force: true });
 });
@@ -472,6 +477,77 @@ test('opens where it was, and a crash of the app stops the server too', async ()
   assert.ok(await answersWithin(10_000));
   app.process().kill('SIGKILL');
   assert.ok(await goneWithin(10_000), 'the server outlived the app');
+});
+
+/** Quit as a person does, from the menu or with the keys. */
+const quit = () => app.evaluate(({ app: electron }) => void setTimeout(() => electron.quit(), 0));
+const windowCount = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length);
+async function until(what: string, done: () => Promise<boolean>, ms = 10_000): Promise<void> {
+  for (const end = Date.now() + ms; Date.now() < end; ) {
+    if (await done()) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.fail(`never happened: ${what}`);
+}
+
+test('with a scheduled workflow, quitting closes the windows and keeps it running', async () => {
+  await launch();
+  const scheduled = (enabled: boolean) =>
+    call('PUT', '/api/workflow/engine/workflows/every-minute', {
+      id: 'every-minute',
+      name: 'Every minute',
+      triggers: [{ id: 'cron', kind: 'cron', enabled, cron: '* * * * *' }],
+      pipelines: [
+        { id: 'main', name: 'Main', pipes: [{ id: 'start', role: 'source', type: 'source.trigger.cron', config: { triggerId: 'cron' } }], edges: [] },
+      ],
+    });
+  const saved = await scheduled(true);
+  assert.ok(saved.status < 300, JSON.stringify(saved.body));
+
+  // Cancel changes nothing.
+  await answerDialogs(2);
+  await quit();
+  await until('the question', async () => (await dialogsSaid()).length > 0);
+  assert.deepEqual(await dialogsSaid(), ['Keep your workflows running?']);
+  assert.equal(await windowCount(), 1);
+
+  await answerDialogs(0);
+  await quit();
+  await until('no window left', async () => (await windowCount()) === 0);
+  assert.ok(await answers(), 'the server stopped');
+  if (process.platform === 'darwin') {
+    await until('left the Dock', () => app.evaluate(({ app: electron }) => !electron.dock!.isVisible()));
+  }
+
+  // It starts by itself with no window open. A new schedule is picked up
+  // within 30 seconds, and then starts on the next full minute.
+  const data = readdirSync(home, { recursive: true, encoding: 'utf8' }).find((name) => name.endsWith('workflow-engine.sqlite'))!;
+  const workflows = new DatabaseSync(join(home, data), { readOnly: true });
+  const runs = workflows.prepare("SELECT count(*) AS n FROM workflow_runs WHERE workflow_id = 'every-minute'");
+  await until('a scheduled run', async () => (runs.get() as { n: number }).n > 0, 95_000);
+  workflows.close();
+  assert.equal(await windowCount(), 0);
+
+  const opening = app.waitForEvent('window');
+  await app.evaluate(({ app: electron }) => void electron.emit('second-instance'));
+  page = await opening;
+  await page.waitForLoadState('load');
+
+  // Asked once only. And with nothing left to run, quitting is quitting.
+  await answerDialogs(2);
+  await quit();
+  await until('no window left', async () => (await windowCount()) === 0);
+  assert.deepEqual(await dialogsSaid(), []);
+  const again = app.waitForEvent('window');
+  await app.evaluate(({ app: electron }) => void electron.emit('second-instance'));
+  page = await again;
+  await page.waitForLoadState('load');
+  const off = await scheduled(false);
+  assert.ok(off.status < 300, JSON.stringify(off.body));
+  const gone = app.waitForEvent('close');
+  await quit();
+  await gone;
+  assert.ok(await goneWithin(1000), 'the server outlived the app');
 });
 
 test('beside a Fox it did not start, says why browser sign-in is not possible', async () => {
