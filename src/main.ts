@@ -1,7 +1,22 @@
 import { createWriteStream, existsSync, mkdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, clipboard, dialog, Menu, screen, type Session, session, shell, type WebContents } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  Menu,
+  nativeImage,
+  powerMonitor,
+  screen,
+  type Session,
+  session,
+  shell,
+  Tray,
+  type WebContents,
+} from 'electron';
+import { type BackgroundWork, describeWork, hasWork, trayMenu } from './background.ts';
 import { providerOf, signInThroughBrowser } from './browser-sign-in.ts';
 import { FoxServer } from './fox-server.ts';
 import { menuTemplate, textMenu } from './menu.ts';
@@ -21,6 +36,11 @@ let server: FoxServer | undefined;
 let settings: Settings = {};
 let origin = '';
 let quitting = false;
+/** Really going: nothing may keep the app in the menu bar any more. */
+let leaving = false;
+/** The menu bar icon, only while workflows run without a window. */
+let tray: Tray | undefined;
+let workCheck: NodeJS.Timeout | undefined;
 
 const web = {
   contextIsolation: true,
@@ -177,6 +197,11 @@ function guardPage(contents: WebContents): void {
       cancelId: 0,
     });
     if (choice === 1) event.preventDefault();
+    // Staying calls off a quit, so the next one asks again.
+    else {
+      leaving = false;
+      staying = undefined;
+    }
   });
 
   contents.on('render-process-gone', (_event, details) => {
@@ -198,7 +223,94 @@ function guardPage(contents: WebContents): void {
   });
 }
 
+function quitCompletely(): void {
+  leaving = true;
+  app.quit();
+}
+
+async function remainingWork(): Promise<BackgroundWork> {
+  try {
+    return (await server?.backgroundWork()) ?? { automatic: 0, running: 0 };
+  } catch {
+    return { automatic: 0, running: 0 };
+  }
+}
+
+/** The person is told once; after that the menu bar icon says it. */
+async function askToKeepRunning(work: BackgroundWork): Promise<'keep' | 'quit' | 'cancel'> {
+  if (settings.knowsBackground) return 'keep';
+  const { response } = await dialog.showMessageBox({
+    type: 'info',
+    message: 'Keep your workflows running?',
+    detail:
+      `${describeWork(work)}. The windows close, and Fox Schema stays in the ` +
+      `${process.platform === 'darwin' ? 'menu bar' : 'notification area'} until you choose “Quit Completely” there.`,
+    buttons: ['Keep Running', 'Quit Completely', 'Cancel'],
+    defaultId: 0,
+    cancelId: 2,
+  });
+  if (response === 1) return 'quit';
+  if (response !== 0) return 'cancel';
+  settings = { ...settings, knowsBackground: true };
+  writeSettings(settingsFile, settings);
+  return 'keep';
+}
+
+let deciding = false;
+/** The windows are closing to leave only the menu bar icon. */
+let staying: BackgroundWork | undefined;
+async function quitOrStay(): Promise<void> {
+  if (deciding) return;
+  deciding = true;
+  try {
+    const work = await remainingWork();
+    const choice = hasWork(work) ? await askToKeepRunning(work) : 'quit';
+    if (choice === 'quit') quitCompletely();
+    // Closing the last window can be what started this: give it back.
+    if (choice === 'cancel' && allWindows().length === 0) await openWindow(origin);
+    if (choice !== 'keep') return;
+    if (allWindows().length === 0) return stayInMenuBar(work);
+    // Once the last one is closed: a window with unsaved changes may be kept open.
+    staying = work;
+    for (const window of allWindows()) window.close();
+  } finally {
+    deciding = false;
+  }
+}
+
+function stayInMenuBar(work: BackgroundWork): void {
+  staying = undefined;
+  if (tray) return;
+  const icon = nativeImage.createEmpty();
+  for (const scaleFactor of [1, 2]) {
+    const size = 18 * scaleFactor;
+    icon.addRepresentation({ scaleFactor, buffer: nativeImage.createFromPath(iconFile).resize({ width: size, height: size }).toPNG() });
+  }
+  tray = new Tray(icon);
+  tray.setToolTip('Fox Schema: workflows are running');
+  const show = (now: BackgroundWork) =>
+    tray?.setContextMenu(Menu.buildFromTemplate(trayMenu(now, () => void openWindow(origin), quitCompletely)));
+  show(work);
+  app.dock?.hide();
+  // Once a last run is over, there is nothing to stay for.
+  workCheck = setInterval(() => {
+    void server?.backgroundWork().then(
+      (now) => (hasWork(now) ? show(now) : tray && !deciding && allWindows().length === 0 && quitCompletely()),
+      () => {}
+    );
+  }, 30_000);
+}
+
+function leaveMenuBar(): void {
+  clearInterval(workCheck);
+  tray?.destroy();
+  tray = undefined;
+  void app.dock?.show().then(() => app.focus({ steal: true }));
+}
+
 async function openWindow(url: string): Promise<void> {
+  staying = undefined;
+  if (tray) leaveMenuBar();
   const first = allWindows().length === 0;
   const place = first
     ? reachableBounds(
@@ -226,6 +338,7 @@ async function openWindow(url: string): Promise<void> {
 }
 
 function watchServer(current: FoxServer, log: (text: string) => void): void {
+  const startedAt = Date.now();
   current.onCrash((code) => {
     if (quitting) return;
     void (async () => {
@@ -240,13 +353,15 @@ function watchServer(current: FoxServer, log: (text: string) => void): void {
           defaultId: 0,
           cancelId: 2,
         });
-      let { response } = await ask();
+      // With no window there is no one to ask: bring the workflows back, but not over and over.
+      const alone = tray !== undefined && Date.now() - startedAt > 60_000;
+      let { response } = alone ? { response: 0 } : await ask();
       while (response === 1) {
         shell.showItemInFolder(logFile());
         ({ response } = await ask());
       }
       if (response === 2) {
-        app.quit();
+        quitCompletely();
         return;
       }
       try {
@@ -255,7 +370,7 @@ function watchServer(current: FoxServer, log: (text: string) => void): void {
         watchServer(server, log);
       } catch (error) {
         dialog.showErrorBox('Fox Schema could not restart', error instanceof Error ? error.message : String(error));
-        app.quit();
+        quitCompletely();
       }
     })();
   });
@@ -295,6 +410,11 @@ async function start(): Promise<void> {
   askWhereToSave(session.defaultSession);
   app.on('web-contents-created', (_event, contents) => guardPage(contents));
   watchServer(server, log);
+  // Staying would hold up a log-out or shutdown. One that is called off changes nothing.
+  powerMonitor.on('shutdown', () => {
+    leaving = true;
+    setTimeout(() => (leaving = quitting), 60_000).unref();
+  });
 
   await openWindow(url);
   // The first address may hold a one-time link, so later windows use the plain one.
@@ -316,8 +436,16 @@ if (!app.requestSingleInstanceLock()) {
     window.focus();
   });
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
+    if (staying) stayInMenuBar(staying);
+    else if (process.platform !== 'darwin') app.quit();
   });
+  app.on('before-quit', (event) => {
+    if (leaving || !server?.owned) return;
+    event.preventDefault();
+    void quitOrStay();
+  });
+  // Told to stop from outside, not by the person in the app.
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(signal, quitCompletely);
   // Wait for the server to close its databases before the app goes.
   app.on('will-quit', (event) => {
     if (!server?.owned || quitting) return;

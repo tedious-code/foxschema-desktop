@@ -10,6 +10,8 @@
    person's browser, and Fox hands the session to the app. Fox's built-in sign-in
    accepts only port 3210 on a person's machine, so on another port the app says so.
    Connecting Google Cloud (Credentials) does not come back to the app yet.
+   Workflows keep running in the menu bar after quitting (macOS tested; needs a
+   foxSchema with `GET /api/workflow/background`, newer than 0.3.89).
 4. **Installers.** macOS, Windows and Linux, each with the official Node build
    for that system, and each tested on a clean machine.
 5. **Signing, updates and releases.** Follows each `foxschema` release.

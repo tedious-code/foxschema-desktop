@@ -30,6 +30,12 @@ npm start
 It uses the same saved connections and history as the `foxschema` command. If
 Fox is already running, the window opens that one and leaves it running on quit.
 
+**Workflows keep running after you quit.** If a workflow has a schedule or a
+webhook that is on, or a run is under way, the windows close and Fox stays in the
+menu bar (Windows and Linux: the notification area). Its menu opens Fox again or
+quits completely. With nothing to run, or the workflow engine disabled, quitting
+stops everything. Nothing runs while the computer is asleep or you are logged out.
+
 ## Test it
 
 ```bash
@@ -56,6 +62,7 @@ FOX_TEST_MONGO=27117 FOX_TEST_REDIS=6479 FOX_TEST_POSTGRES=5532 npm run test:app
 | `src/main.ts` | The window, permissions, and starting and quitting |
 | `src/fox-server.ts` | Runs `foxschema serve` and stops it with the app |
 | `src/browser-sign-in.ts` | Google, Microsoft and GitHub sign-in through the person's browser |
+| `src/background.ts` | What is left to run after quitting, and the menu bar icon's menu |
 | `src/menu.ts` | The menu bar and right-click menu, clear of Fox's own shortcuts |
 | `src/settings.ts` | The remembered window size and save folder |
 | `src/navigation.ts` | What may open in the window; everything else goes to the browser |

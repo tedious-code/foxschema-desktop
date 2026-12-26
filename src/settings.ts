@@ -14,6 +14,8 @@ export interface Settings {
   maximized?: boolean;
   /** Where the last file was saved. */
   saveFolder?: string;
+  /** The person knows that workflows keep running after they quit. */
+  knowsBackground?: boolean;
 }
 
 const isBounds = (value: unknown): value is Bounds =>
@@ -29,6 +31,7 @@ export function readSettings(file: string): Settings {
       ...(isBounds(raw.bounds) ? { bounds: raw.bounds } : {}),
       ...(raw.maximized === true ? { maximized: true } : {}),
       ...(typeof raw.saveFolder === 'string' ? { saveFolder: raw.saveFolder } : {}),
+      ...(raw.knowsBackground === true ? { knowsBackground: true } : {}),
     };
   } catch {
     return {};
