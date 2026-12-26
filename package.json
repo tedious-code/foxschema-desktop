@@ -19,7 +19,7 @@
   "scripts": {
     "runtime": "node scripts/prepare-runtime.mjs",
     "build": "tsc -p tsconfig.json",
-    "start": "npm run build && electron .",
+    "start": "npm run build && node scripts/name-dev-app.mjs && electron .",
     "test": "node --test \"test/unit/*.test.ts\"",
     "test:app": "npm run build && node --test \"test/app/*.test.ts\"",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json"

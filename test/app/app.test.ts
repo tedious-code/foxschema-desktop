@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
 import { _electron, type ElectronApplication, type Page } from 'playwright-core';
+import { type FakeGitHub, startFakeGitHub } from './fake-github.ts';
 
 const root = join(import.meta.dirname, '..', '..');
 const home = mkdtempSync(join(tmpdir(), 'fox-desktop-'));
@@ -28,6 +29,8 @@ const freePort = () =>
   });
 
 let port = 0;
+const owner = { email: 'desktop-test@example.com', password: randomBytes(18).toString('base64url') };
+let github: FakeGitHub;
 let app: ElectronApplication;
 let page: Page;
 
@@ -49,6 +52,7 @@ async function launch(): Promise<void> {
       UPDATE_FEED_URL: 'off',
       FOX_VERIFY_MAIL_URL: 'off',
       FOX_ACCOUNT_MAIL_URL: 'off',
+      ...github.env,
     },
   });
   page = await app.firstWindow({ timeout: 60_000 });
@@ -62,6 +66,13 @@ const answers = async () => {
     return false;
   }
 };
+async function answersWithin(ms: number): Promise<boolean> {
+  for (const end = Date.now() + ms; Date.now() < end; ) {
+    if (await answers()) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
+}
 async function goneWithin(ms: number): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; ) {
     if (!(await answers())) return true;
@@ -99,10 +110,12 @@ const call = (method: string, path: string, body?: unknown) =>
 before(async () => {
   mkdirSync(join(home, 'electron'), { recursive: true });
   port = await freePort();
+  github = await startFakeGitHub(home, owner.email);
   await launch();
 });
 after(async () => {
   await app?.close().catch(() => {});
+  github?.close();
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -135,10 +148,7 @@ test('other sites go to the browser, not a new window', async () => {
 });
 
 test('compares two databases', async () => {
-  const setup = await call('POST', '/api/auth/setup', {
-    email: 'desktop-test@example.com',
-    password: randomBytes(18).toString('base64url'),
-  });
+  const setup = await call('POST', '/api/auth/setup', owner);
   assert.equal(setup.status, 200, JSON.stringify(setup.body));
   const make = async (name: string, sql: string) => {
     const file = join(home, name);
@@ -350,6 +360,85 @@ test('asks before closing a window with unsaved changes', async () => {
   await page.evaluate(() => removeEventListener('beforeunload', (globalThis as { keep?: () => void }).keep!));
 });
 
+/** Stands in for the browser and its waiting box: keeps the address, and the box open. */
+const catchBrowser = () =>
+  app.evaluate(({ shell, dialog }) => {
+    const kept = { opened: [] as string[], boxes: [] as string[], closed: 0, press: (_button: number) => {} };
+    (globalThis as { kept?: typeof kept }).kept = kept;
+    shell.openExternal = async (url) => void kept.opened.push(url);
+    dialog.showMessageBox = ((_window: unknown, box: { message: string; signal: AbortSignal }) => {
+      kept.boxes.push(box.message);
+      return new Promise((done) => {
+        kept.press = (response) => done({ response, checkboxChecked: false });
+        box.signal.addEventListener('abort', () => (kept.closed++, done({ response: 0, checkboxChecked: false })));
+      });
+    }) as never;
+  });
+type Kept = { opened: string[]; boxes: string[]; closed: number; press: (button: number) => void };
+const kept = () =>
+  app.evaluate(() => {
+    const { opened, boxes, closed } = (globalThis as unknown as { kept: Kept }).kept;
+    return { opened, boxes, closed };
+  });
+
+/** Sign out, press Fox's own GitHub button, and get the address the browser was sent to. */
+async function pressGitHub(): Promise<string> {
+  await call('POST', '/api/auth/logout', {});
+  await page.goto(`http://localhost:${port}/`);
+  await catchBrowser();
+  // Not click(): it waits for the page the app keeps the window from opening.
+  await page.getByTestId('auth-sso-buttons-continue-github').evaluate((button: HTMLElement) => button.click());
+  for (let i = 0; i < 50 && (await kept()).opened.length === 0; i++) await new Promise((r) => setTimeout(r, 100));
+  return (await kept()).opened[0]!;
+}
+
+/** What the browser does: Fox, GitHub, and back to Fox. Returns the last page. */
+async function signInInBrowser(address: string): Promise<{ text: string; cookies: string[] }> {
+  const start = await fetch(address, { redirect: 'manual' });
+  const authorize = new URL(start.headers.get('location')!);
+  assert.equal(authorize.hostname, 'github.com');
+  assert.equal(authorize.searchParams.get('redirect_uri'), `http://localhost:${port}/api/auth/sso/github/callback`);
+  const back = await fetch(
+    `${authorize.searchParams.get('redirect_uri')}?code=ok&state=${encodeURIComponent(authorize.searchParams.get('state')!)}`,
+    { redirect: 'manual', headers: { cookie: start.headers.getSetCookie()[0]!.split(';')[0]! } }
+  );
+  return { text: await back.text(), cookies: back.headers.getSetCookie() };
+}
+
+test('signs in with GitHub through the browser', async () => {
+  // The first time, Fox asks for the password of the account with that email.
+  const linking = page.waitForURL(/sso_link=1/, { timeout: 15_000 });
+  await Promise.all([linking, pressGitHub().then(signInInBrowser)]);
+  assert.equal((await call('POST', '/api/auth/sso/link', { password: owner.password })).status, 200);
+
+  const address = await pressGitHub();
+  const before = await page.evaluate(async () => (await (await fetch('/api/auth/me')).json()).user ?? null);
+  assert.equal(before, null, 'still signed in');
+  const last = await signInInBrowser(address);
+  assert.match(last.text, /You are signed in/);
+  assert.ok(!last.cookies.some((cookie) => /^sid=[^;]/.test(cookie)), 'the browser got the session too');
+  await page.getByTestId('home-drivers').or(page.getByText('Welcome to FoxSchema')).first().waitFor({ timeout: 15_000 });
+  assert.equal((await call('GET', '/api/auth/me')).body.user.email, owner.email);
+  const { boxes, closed } = await kept();
+  assert.deepEqual(boxes, ['Finish signing in in your browser']);
+  assert.equal(closed, 1, 'the waiting box stayed open');
+});
+
+test('a sign-in can be cancelled, and then signs nobody in', async () => {
+  const address = await pressGitHub();
+  const cancelled = page.waitForURL(/sso_error=/, { timeout: 15_000 }).catch(() => {});
+  await app.evaluate(() => (globalThis as unknown as { kept: Kept }).kept.press(0));
+  await cancelled;
+  await page.getByText('Sign-in was cancelled').waitFor({ timeout: 10_000 });
+  assert.match(await (await fetch(address)).text(), /Sign-in did not finish/);
+  assert.equal((await call('POST', '/api/auth/login', owner)).status, 200);
+  await page.goto(`http://localhost:${port}/`);
+});
+
+test('the page itself cannot ask for a sign-in', async () => {
+  assert.equal((await call('POST', '/api/auth/sso/app', { provider: 'github' })).status, 403);
+});
+
 test('restarts a crashed server under the open page', { skip: process.platform === 'win32' }, async () => {
   await page.evaluate(() => void ((globalThis as { mark?: string }).mark = 'unsaved work'));
   await answerDialogs(0);
@@ -380,7 +469,31 @@ test('opens where it was, and a crash of the app stops the server too', async ()
   await launch();
   const { width, height } = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getBounds());
   assert.deepEqual({ width, height }, { width: 1100, height: 700 });
-  assert.ok(await answers());
+  assert.ok(await answersWithin(10_000));
   app.process().kill('SIGKILL');
   assert.ok(await goneWithin(10_000), 'the server outlived the app');
+});
+
+test('beside a Fox it did not start, says why browser sign-in is not possible', async () => {
+  const other = spawn(join(root, 'runtime', 'node', process.platform === 'win32' ? 'node.exe' : 'node'), [
+    join(root, 'runtime', 'fox', 'dist', 'index.js'), 'serve', '--port', String(port),
+  ], {
+    stdio: ['pipe', 'ignore', 'ignore'],
+    env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, FOXSCHEMA_KEY: 'ab'.repeat(32), SIGNUP_WEBHOOK_URL: 'off', UPDATE_FEED_URL: 'off', ...github.env },
+  });
+  try {
+    assert.ok(await answersWithin(30_000));
+    await launch();
+    await call('POST', '/api/auth/logout', {});
+    await page.goto(`http://localhost:${port}/`);
+    await answerDialogs(0);
+    await page.getByTestId('auth-sso-buttons-continue-github').evaluate((button: HTMLElement) => button.click());
+    for (let i = 0; i < 50 && (await dialogsSaid()).length === 0; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(await dialogsSaid(), ['Fox Schema is also running outside this app']);
+    await app.close();
+    assert.ok(await answers(), 'the app stopped a server it did not start');
+  } finally {
+    other.stdin.end();
+  }
+  assert.ok(await goneWithin(10_000));
 });

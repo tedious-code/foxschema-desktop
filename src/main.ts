@@ -2,6 +2,7 @@ import { createWriteStream, existsSync, mkdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, clipboard, dialog, Menu, screen, type Session, session, shell, type WebContents } from 'electron';
+import { providerOf, signInThroughBrowser } from './browser-sign-in.ts';
 import { FoxServer } from './fox-server.ts';
 import { menuTemplate, textMenu } from './menu.ts';
 import { destinationOf } from './navigation.ts';
@@ -11,6 +12,9 @@ import { reachableBounds, readSettings, type Settings, writeSettings } from './s
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // Installed builds keep the runtime beside the app's code (stage 4).
 const paths = runtimePaths(app.isPackaged ? join(process.resourcesPath, 'runtime') : join(root, 'runtime'));
+// A separate profile (the tests use one) keeps its own logs too.
+if (app.commandLine.hasSwitch('user-data-dir')) app.setAppLogsPath(join(app.getPath('userData'), 'logs'));
+const iconFile = join(root, 'resources', 'icon.png');
 const settingsFile = join(app.getPath('userData'), 'window.json');
 
 let server: FoxServer | undefined;
@@ -70,31 +74,90 @@ function askWhereToSave(ses: Session): void {
   });
 }
 
+/** The page whose sign-in is under way, so a second click does not start another. */
+const signingIn = new WeakSet<WebContents>();
+
+/** When macOS last put this app in front. */
+let inFrontSince = 0;
+app.on('did-become-active', () => {
+  inFrontSince = Date.now();
+});
+
+/**
+ * Opens the person's browser so that it ends up in front. macOS is not done
+ * putting an app in front when it says so: a browser opened in that moment is
+ * covered again by this window, and Fox can ask for one as soon as it starts.
+ */
+async function openBrowserInFront(url: string): Promise<void> {
+  const rest = inFrontSince + 1000 - Date.now();
+  if (rest > 0) await new Promise((done) => setTimeout(done, rest));
+  await shell.openExternal(url);
+}
+
+async function browserSignIn(contents: WebContents, provider: string): Promise<void> {
+  const window = BrowserWindow.fromWebContents(contents);
+  if (!window || !server || signingIn.has(contents)) return;
+  if (!server.owned) {
+    await dialog.showMessageBox(window, {
+      type: 'info',
+      message: 'Fox Schema is also running outside this app',
+      detail:
+        'Signing in with Google, Microsoft or GitHub needs the app to run Fox itself. Quit this app, run ' +
+        '“foxschema stop” in a terminal, and open the app again. Or sign in with your email and password.',
+    });
+    return;
+  }
+  signingIn.add(contents);
+  try {
+    const next = await signInThroughBrowser(origin, server.signInKey, provider, {
+      fetch: (url, init) => contents.session.fetch(url, init),
+      openBrowser: openBrowserInFront,
+      askToWait: async (signal) => {
+        const { response } = await dialog.showMessageBox(window, {
+          type: 'info',
+          message: 'Finish signing in in your browser',
+          detail: 'This window continues by itself once you are signed in.',
+          buttons: ['Cancel', 'Open Browser Again'],
+          defaultId: 1,
+          cancelId: 0,
+          signal,
+        });
+        return response === 1 ? 'open-again' : 'cancel';
+      },
+    });
+    if (contents.isDestroyed()) return;
+    await contents.loadURL(new URL(next, origin).href);
+    if (window.isMinimized()) window.restore();
+    window.show();
+    app.focus({ steal: true });
+  } catch (error) {
+    if (!contents.isDestroyed()) {
+      dialog.showErrorBox('Sign-in did not finish', error instanceof Error ? error.message : String(error));
+    }
+  } finally {
+    signingIn.delete(contents);
+  }
+}
+
 /** Whether the window itself may go there; otherwise deal with it. */
-function mayOpen(target: string): boolean {
+function mayOpen(contents: WebContents, target: string): boolean {
   const where = destinationOf(target, origin);
   if (where === 'app') return true;
   if (where === 'browser') void shell.openExternal(target);
-  if (where === 'browser-sign-in') {
-    void dialog.showMessageBox({
-      type: 'info',
-      message: 'Sign in with your email and password',
-      detail: 'Signing in with Google, Microsoft or GitHub does not work in the desktop app yet.',
-    });
-  }
+  if (where === 'browser-sign-in') void browserSignIn(contents, providerOf(target));
   return false;
 }
 
 function guardPage(contents: WebContents): void {
   contents.on('will-attach-webview', (event) => event.preventDefault());
   contents.on('will-navigate', (event) => {
-    if (!mayOpen(event.url)) event.preventDefault();
+    if (!mayOpen(contents, event.url)) event.preventDefault();
   });
   contents.on('will-redirect', (event) => {
-    if (event.isMainFrame && !mayOpen(event.url)) event.preventDefault();
+    if (event.isMainFrame && !mayOpen(contents, event.url)) event.preventDefault();
   });
   contents.setWindowOpenHandler(({ url }) =>
-    mayOpen(url)
+    mayOpen(contents, url)
       ? { action: 'allow', overrideBrowserWindowOptions: { width: 1280, height: 840, webPreferences: web } }
       : { action: 'deny' }
   );
@@ -151,7 +214,7 @@ async function openWindow(url: string): Promise<void> {
     minHeight: 600,
     title: 'Fox Schema',
     backgroundColor: '#020617',
-    icon: join(root, 'resources', 'icon.png'),
+    icon: iconFile,
     webPreferences: web,
   });
   if (first && settings.maximized) window.maximize();
@@ -202,6 +265,8 @@ async function start(): Promise<void> {
   for (const file of [paths.node, paths.foxEntry]) {
     if (!existsSync(file)) throw new Error(`Part of the app is missing: ${file}`);
   }
+  // macOS takes a window's icon from the app itself; run from source, that is Electron's.
+  if (!app.isPackaged) app.dock?.setIcon(iconFile);
   settings = readSettings(settingsFile);
   const log = openLog();
   server = await FoxServer.start(paths, log, Number(process.env.FOXSCHEMA_PORT) || undefined);

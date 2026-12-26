@@ -21,6 +21,11 @@ test('a broken ready line never puts its sign-in link in the log', () => {
 });
 
 test('the server does not inherit settings that change how Node runs', () => {
-  const env = serverEnv({ PATH: '/bin', NODE_OPTIONS: '--inspect', ELECTRON_RUN_AS_NODE: '1', NODE_ENV: 'test' });
-  assert.deepEqual(env, { PATH: '/bin', FOXSCHEMA_SELF_UPDATE: 'false', FOXSCHEMA_MANAGED_DRIVERS: 'true' });
+  const env = serverEnv({ PATH: '/bin', NODE_OPTIONS: '--inspect', ELECTRON_RUN_AS_NODE: '1', NODE_ENV: 'test' }, 'key');
+  assert.deepEqual(env, {
+    PATH: '/bin',
+    FOXSCHEMA_SELF_UPDATE: 'false',
+    FOXSCHEMA_MANAGED_DRIVERS: 'true',
+    FOXSCHEMA_APP_SIGN_IN_KEY: 'key',
+  });
 });

@@ -12,8 +12,7 @@ export function destinationOf(target: string, appOrigin: string): Destination {
     return 'refuse';
   }
   if (url.origin === appOrigin) {
-    // Google and Microsoft refuse sign-in inside an app window, and the cookie
-    // that finishes it would be in the wrong browser. See docs/PLAN.md, stage 3.
+    // Google and Microsoft refuse sign-in inside an app window. See browser-sign-in.ts.
     return /^\/api\/auth\/sso\/[^/]+\/start\/?$/.test(url.pathname) ? 'browser-sign-in' : 'app';
   }
   return url.protocol === 'https:' || url.protocol === 'http:' || url.protocol === 'mailto:' ? 'browser' : 'refuse';
