@@ -21,8 +21,9 @@ import { providerOf, signInThroughBrowser } from './browser-sign-in.ts';
 import { FoxServer } from './fox-server.ts';
 import { menuTemplate, textMenu } from './menu.ts';
 import { destinationOf } from './navigation.ts';
+import { movePageStorage } from './page-storage.ts';
 import { runtimePaths } from './runtime-paths.ts';
-import { reachableBounds, readSettings, type Settings, writeSettings } from './settings.ts';
+import { type Bounds, besideBounds, reachableBounds, readSettings, type Settings, writeSettings } from './settings.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // Installed builds keep the runtime beside the app's code (stage 4).
@@ -38,6 +39,8 @@ let origin = '';
 let quitting = false;
 /** Really going: nothing may keep the app in the menu bar any more. */
 let leaving = false;
+/** The person chose to stop a query that keeps the server busy. */
+let impatient = false;
 /** The menu bar icon, only while workflows run without a window. */
 let tray: Tray | undefined;
 let workCheck: NodeJS.Timeout | undefined;
@@ -228,12 +231,31 @@ function quitCompletely(): void {
   app.quit();
 }
 
-async function remainingWork(): Promise<BackgroundWork> {
+/** Undefined when the server takes too long to answer: it is busy with a query. */
+async function remainingWork(): Promise<BackgroundWork | undefined> {
   try {
     return (await server?.backgroundWork()) ?? { automatic: 0, running: 0 };
-  } catch {
-    return { automatic: 0, running: 0 };
+  } catch (error) {
+    const busy = error instanceof Error && error.name === 'TimeoutError';
+    return busy ? undefined : { automatic: 0, running: 0 };
   }
+}
+
+/** A long query inside the server keeps it from answering, and from stopping. */
+async function askToStopQuery(): Promise<'quit' | 'cancel'> {
+  const { response } = await dialog.showMessageBox({
+    type: 'warning',
+    message: 'Fox Schema is still working',
+    detail:
+      'A query is probably still running. Quitting now stops it, and changes it has not finished are undone by the ' +
+      'database. Any workflow that is running or scheduled stops too, until you open Fox Schema again.',
+    buttons: ['Keep Open', 'Quit Now'],
+    defaultId: 0,
+    cancelId: 0,
+  });
+  if (response !== 1) return 'cancel';
+  impatient = true;
+  return 'quit';
 }
 
 /** The person is told once; after that the menu bar icon says it. */
@@ -264,11 +286,11 @@ async function quitOrStay(): Promise<void> {
   deciding = true;
   try {
     const work = await remainingWork();
-    const choice = hasWork(work) ? await askToKeepRunning(work) : 'quit';
+    const choice = !work ? await askToStopQuery() : hasWork(work) ? await askToKeepRunning(work) : 'quit';
     if (choice === 'quit') quitCompletely();
     // Closing the last window can be what started this: give it back.
     if (choice === 'cancel' && allWindows().length === 0) await openWindow(origin);
-    if (choice !== 'keep') return;
+    if (choice !== 'keep' || !work) return;
     if (allWindows().length === 0) return stayInMenuBar(work);
     // Once the last one is closed: a window with unsaved changes may be kept open.
     staying = work;
@@ -308,6 +330,13 @@ function leaveMenuBar(): void {
   void app.dock?.show().then(() => app.focus({ steal: true }));
 }
 
+function besidePlace(): Bounds | undefined {
+  const front = BrowserWindow.getFocusedWindow() ?? allWindows()[0];
+  if (!front) return undefined;
+  const bounds = front.getNormalBounds();
+  return besideBounds(bounds, screen.getDisplayMatching(bounds).workArea);
+}
+
 async function openWindow(url: string): Promise<void> {
   staying = undefined;
   if (tray) leaveMenuBar();
@@ -317,7 +346,7 @@ async function openWindow(url: string): Promise<void> {
         settings.bounds,
         screen.getAllDisplays().map((display) => display.workArea)
       )
-    : undefined;
+    : besidePlace();
   const window = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -416,6 +445,17 @@ async function start(): Promise<void> {
     setTimeout(() => (leaving = quitting), 60_000).unref();
   });
 
+  if (settings.origin !== origin) {
+    try {
+      if (settings.origin) await movePageStorage(session.defaultSession, settings.origin, origin);
+      settings = { ...settings, origin };
+      writeSettings(settingsFile, settings);
+    } catch (error) {
+      // The queries are still at the old address: the next start tries again.
+      log(`could not bring the open queries along: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   await openWindow(url);
   // The first address may hold a one-time link, so later windows use the plain one.
   app.on('activate', () => {
@@ -451,7 +491,7 @@ if (!app.requestSingleInstanceLock()) {
     if (!server?.owned || quitting) return;
     event.preventDefault();
     quitting = true;
-    void server.stop().finally(() => app.quit());
+    void server.stop(impatient ? 1_000 : undefined).finally(() => app.quit());
   });
   app
     .whenReady()

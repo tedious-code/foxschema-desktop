@@ -25,6 +25,8 @@ export type ServerLine = { kind: 'ready' | 'running'; address: FoxAddress } | { 
 const START_LIMIT_MS = 60_000;
 /** A little longer than `foxschema serve` gives its own shutdown. */
 const STOP_LIMIT_MS = 10_000;
+/** Long enough for an idle server; one busy with a query does not answer at all. */
+const ANSWER_LIMIT_MS = 2_000;
 
 /** Read one line of the server's output. */
 export function parseServerLine(line: string): ServerLine {
@@ -141,7 +143,7 @@ export class FoxServer {
   async backgroundWork(): Promise<BackgroundWork> {
     const res = await fetch(`http://localhost:${this.address.port}/api/workflow/background`, {
       headers: { 'x-fox-app-key': this.signInKey },
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
     });
     return readWork(res.ok ? await res.json() : null);
   }
@@ -154,12 +156,16 @@ export class FoxServer {
     });
   }
 
-  /** Ask the server to finish, and end it if it does not. */
-  async stop(): Promise<void> {
+  /**
+   * Ask the server to finish, and end it if it does not. A database engine
+   * inside the server (SQLite, DuckDB) can hold up everything else in it, the
+   * request to stop too.
+   */
+  async stop(limitMs = STOP_LIMIT_MS): Promise<void> {
     if (!this.owned) return;
     this.#stopping = true;
     this.#child.stdin?.end();
-    const timer = setTimeout(() => this.#child.kill('SIGKILL'), STOP_LIMIT_MS);
+    const timer = setTimeout(() => this.#child.kill('SIGKILL'), limitMs);
     await this.#exited;
     clearTimeout(timer);
   }

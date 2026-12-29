@@ -55,8 +55,23 @@ async function launch(): Promise<void> {
       ...github.env,
     },
   });
-  page = await app.firstWindow({ timeout: 60_000 });
+  page = await firstRealWindow();
   await page.waitForLoadState('load');
+}
+
+/** Not firstWindow(): after a port change that is the page without a window that brings the queries along. */
+async function firstRealWindow(): Promise<Page> {
+  for (const end = Date.now() + 60_000; Date.now() < end; ) {
+    for (const candidate of app.windows()) {
+      try {
+        if (await (await app.browserWindow(candidate)).evaluate((window) => Boolean(window))) return candidate;
+      } catch {
+        // It closed while we looked.
+      }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error('no window opened');
 }
 
 const answers = async () => {
@@ -105,6 +120,23 @@ const call = (method: string, path: string, body?: unknown) =>
       return { status: res.status, body: text ? JSON.parse(text) : null };
     },
     [method, path, body] as const
+  );
+
+/** Type into the SQL editor of this window, as a person does. */
+async function typeQuery(window: Page, sql: string): Promise<void> {
+  await window.getByTestId('view-sql-editor-btn').click();
+  await window.locator('.view-lines').first().click();
+  await window.keyboard.press(process.platform === 'darwin' ? 'Meta+End' : 'Control+End');
+  await window.keyboard.type(sql);
+}
+/** Everything the editor has saved in this app, from every window. */
+const savedQueries = (window: Page) =>
+  window.evaluate(() =>
+    Object.keys(localStorage)
+      .filter((key) => key.startsWith('foxschema-sql-editor'))
+      .flatMap((key) => (JSON.parse(localStorage.getItem(key)!).state?.tabs ?? []) as Array<{ sql: string }>)
+      .map((tab) => tab.sql)
+      .join('\n')
   );
 
 before(async () => {
@@ -350,6 +382,34 @@ test('opens a second window from the menu, still signed in', async () => {
   await second.close();
 });
 
+test('a new window does not cover the first, and each keeps its own queries', async () => {
+  const opening = app.waitForEvent('window');
+  await app.evaluate(({ Menu }) => {
+    const file = Menu.getApplicationMenu()!.items.find((item) => item.label === 'File')!;
+    file.submenu!.items.find((item) => item.label === 'New Window')!.click();
+  });
+  const second = await opening;
+  await second.waitForLoadState('load');
+  const places = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((window) => window.getBounds()));
+  assert.notDeepEqual([places[0]!.x, places[0]!.y], [places[1]!.x, places[1]!.y]);
+
+  await typeQuery(page, "SELECT 'first window'");
+  await typeQuery(second, "SELECT 'second window'");
+  await typeQuery(page, ' -- typed last');
+  // Two windows saving at the same moment settle within a second or so.
+  await until('both queries are saved', async () => {
+    const saved = await savedQueries(page);
+    return /first window' -- typed last/.test(saved) && /second window/.test(saved);
+  });
+  await second.close();
+  await page.reload();
+  await page.getByTestId('view-sql-editor-btn').click();
+  await page.locator('.view-lines').first().waitFor();
+  // The closed window's query is now a tab here.
+  assert.match(await savedQueries(page), /second window/);
+  await page.getByTestId('home-open-btn').click();
+});
+
 test('asks before closing a window with unsaved changes', async () => {
   await page.evaluate(() => {
     const keep = (event: Event) => event.preventDefault();
@@ -477,6 +537,57 @@ test('opens where it was, and a crash of the app stops the server too', async ()
   assert.ok(await answersWithin(10_000));
   app.process().kill('SIGKILL');
   assert.ok(await goneWithin(10_000), 'the server outlived the app');
+});
+
+test('open queries come along when Fox starts on another port, and go back', async () => {
+  const usual = port;
+  const start = async (at: number) => {
+    port = at;
+    await launch();
+    await page.getByTestId('view-sql-editor-btn').click();
+    await page.locator('.view-lines').first().waitFor();
+    assert.equal(new URL(page.url()).port, String(at));
+  };
+  await start(await freePort());
+  assert.match(await savedQueries(page), /typed last/);
+  await typeQuery(page, "SELECT 'on another port'");
+  await until('the query is saved', async () => /on another port/.test(await savedQueries(page)));
+  await app.close();
+  await start(usual);
+  assert.match(await savedQueries(page), /on another port/);
+  await app.close();
+});
+
+test('a query that keeps the server busy: asks, then quits at once', async () => {
+  await launch();
+  const saved = await call('POST', '/api/connections', {
+    name: 'busy.db', dialect: 'sqlite', schema: 'main', option: { host: '', port: 0, username: '', database: join(home, 'a.db') },
+  });
+  const connectionId = saved.body?.id ?? saved.body?.connection?.id;
+  assert.ok(connectionId, JSON.stringify(saved.body));
+  await page.evaluate((id) => {
+    const endless = 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 900000000) SELECT count(*) FROM n';
+    void fetch('/api/sql/execute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ connectionId: id, statements: [endless] }),
+    }).catch(() => {});
+  }, connectionId);
+  await until('the server is busy', async () => !(await answers()));
+
+  await answerDialogs(0);
+  await quit();
+  await until('the question', async () => (await dialogsSaid()).length > 0);
+  assert.deepEqual(await dialogsSaid(), ['Fox Schema is still working']);
+  assert.equal(await windowCount(), 1, 'closed although the answer was Keep Open');
+
+  await answerDialogs(1);
+  const gone = app.waitForEvent('close');
+  const from = Date.now();
+  await quit();
+  await gone;
+  assert.ok(Date.now() - from < 6_000, `took ${Date.now() - from} ms`);
+  assert.ok(await goneWithin(1000), 'the server outlived the app');
 });
 
 /** Quit as a person does, from the menu or with the keys. */

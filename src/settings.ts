@@ -16,6 +16,8 @@ export interface Settings {
   saveFolder?: string;
   /** The person knows that workflows keep running after they quit. */
   knowsBackground?: boolean;
+  /** Where Fox's pages were last served, and so where what they saved is kept. */
+  origin?: string;
 }
 
 const isBounds = (value: unknown): value is Bounds =>
@@ -32,6 +34,7 @@ export function readSettings(file: string): Settings {
       ...(raw.maximized === true ? { maximized: true } : {}),
       ...(typeof raw.saveFolder === 'string' ? { saveFolder: raw.saveFolder } : {}),
       ...(raw.knowsBackground === true ? { knowsBackground: true } : {}),
+      ...(typeof raw.origin === 'string' ? { origin: raw.origin } : {}),
     };
   } catch {
     return {};
@@ -59,4 +62,19 @@ export function reachableBounds(saved: Bounds | undefined, screens: Bounds[]): B
     return across >= 100 && saved.y >= screen.y - 10 && saved.y <= screen.y + screen.height - 40;
   });
   return reachable ? saved : undefined;
+}
+
+const STEP = 28;
+
+/** A little below and beside the window in front, so that both can be seen. */
+export function besideBounds(front: Bounds, screen: Bounds): Bounds {
+  const width = Math.min(front.width, screen.width);
+  const height = Math.min(front.height, screen.height);
+  // Past an edge of the screen, start again from its corner.
+  const x = front.x + STEP + width > screen.x + screen.width ? screen.x : front.x + STEP;
+  const y = front.y + STEP + height > screen.y + screen.height ? screen.y : front.y + STEP;
+  // A window as large as the screen covers the other wherever it goes: make it smaller.
+  return x === front.x && y === front.y
+    ? { x: x + STEP, y: y + STEP, width: Math.max(900, width - 2 * STEP), height: Math.max(600, height - 2 * STEP) }
+    : { x, y, width, height };
 }
