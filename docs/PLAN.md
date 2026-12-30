@@ -12,6 +12,8 @@
    Connecting Google Cloud (Credentials) does not come back to the app yet.
    Workflows keep running in the menu bar after quitting (macOS tested; needs a
    foxSchema with `GET /api/workflow/background`, newer than 0.3.89).
+   Open queries follow Fox to another port. Quitting during a long SQLite or
+   DuckDB query asks first, then stops at once.
 4. **Installers.** macOS, Windows and Linux, each with the official Node build
    for that system, and each tested on a clean machine.
 5. **Signing, updates and releases.** Follows each `foxschema` release.

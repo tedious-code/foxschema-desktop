@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { reachableBounds, readSettings, writeSettings } from '../../src/settings.ts';
+import { besideBounds, reachableBounds, readSettings, writeSettings } from '../../src/settings.ts';
 
 const folder = mkdtempSync(join(tmpdir(), 'fox-settings-'));
 after(() => rmSync(folder, { recursive: true, force: true }));
@@ -30,4 +30,20 @@ test('writes and reads back; a damaged file means defaults', () => {
   assert.deepEqual(readSettings(file), {});
   writeFileSync(file, '{"bounds":{"x":"left"},"saveFolder":7}');
   assert.deepEqual(readSettings(file), {});
+});
+
+test('puts a new window beside the one in front, on the screen', () => {
+  const front = { x: 100, y: 100, width: 1000, height: 700 };
+  assert.deepEqual(besideBounds(front, laptop), { x: 128, y: 128, width: 1000, height: 700 });
+  // No room to the right: from the left edge again.
+  assert.equal(besideBounds({ ...front, x: 430 }, laptop).x, 0);
+  // As large as the screen: smaller, so the one behind still shows.
+  const over = besideBounds(laptop, laptop);
+  assert.ok(over.x > 0 && over.y > 0 && over.x + over.width <= laptop.width && over.y + over.height <= laptop.height);
+});
+
+test('remembers where the pages were served', () => {
+  const file = join(folder, 'origin.json');
+  writeSettings(file, { origin: 'http://localhost:3211' });
+  assert.deepEqual(readSettings(file), { origin: 'http://localhost:3211' });
 });
